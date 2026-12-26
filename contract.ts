@@ -3,10 +3,37 @@
 //   fingerprint, reconciliation fence, cleanup status, and human-only publish/discard/cleanup actions.
 // - `PublishDraftRequest` (`obo.github.publish`): raised by agents, answered by a Participant or above in Pi Roam's
 //   native Inbox (desktop & mobile) with a collapsible "Show diff" preview.
+// - `GithubToolsKind` (`obo.github.tools`): switchable agent toolset (`list_drafts`, `request_publish`), seeded in Pi.
 
-import { admin, bool, method, nul, obj, oneOf, opt, participant, str, union, viewer } from "@earendil-works/pi-roam/v1";
+import {
+	admin,
+	bool,
+	type IdOf,
+	method,
+	nul,
+	obj,
+	oneOf,
+	opt,
+	participant,
+	str,
+	union,
+	viewer,
+} from "@earendil-works/pi-roam/v1";
+import { toolSwitches } from "@earendil-works/pi-roam/v1/harness";
 import { messages } from "./messages.ts";
 import { githubPlugin } from "./plugin.ts";
+
+// The plugin's message catalog, for translations.
+export { messages } from "./messages.ts";
+
+/** The obo.github agent tools' switches, in the order Settings shows them. */
+export const GITHUB_SWITCHES = ["list_drafts", "request_publish"] as const;
+
+/** The obo.github agent tools: one switch per tool; Use gives the agents those switched on. */
+export const GithubToolsKind = githubPlugin.thing("tools", toolSwitches(GITHUB_SWITCHES, "GitHub drafts"));
+
+/** A GitHub tools thing's id. */
+export type GithubToolsId = IdOf<typeof GithubToolsKind>;
 
 /** A draft PR's lifecycle status. */
 export const DraftStatus = oneOf("pending_publish", "published", "discarded");

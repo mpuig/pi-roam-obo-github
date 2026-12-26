@@ -27,6 +27,11 @@ export const messages = githubPlugin.messages({
 		labelRepo: "Repository",
 		labelBranch: "Branch",
 		labelStatus: "Status",
+		toolsKindTitle: "GitHub drafts",
+		toolsNote: "Agents can inspect staged GitHub draft PRs and request human approval to publish them.",
+		toolsHidden: "Disabled here: agents here and below get no GitHub draft tools.",
+		toolListDrafts: "List staged GitHub draft PRs",
+		toolRequestPublish: "Request human approval to publish a draft PR",
 	},
 	de: {
 		kindTitle: "GitHub-Entwurfs-PR",
@@ -52,5 +57,11 @@ export const messages = githubPlugin.messages({
 		labelRepo: "Repository",
 		labelBranch: "Branch",
 		labelStatus: "Status",
+		toolsKindTitle: "GitHub-Entwürfe",
+		toolsNote:
+			"Agenten können vorbereitete GitHub-Entwurfs-PRs einsehen und eine menschliche Freigabe zum Veröffentlichen anfordern.",
+		toolsHidden: "Hier deaktiviert: Agenten hier und darunter erhalten keine GitHub-Entwurfs-Tools.",
+		toolListDrafts: "Vorbereitete GitHub-Entwurfs-PRs auflisten",
+		toolRequestPublish: "Menschliche Freigabe zum Veröffentlichen eines Entwurfs-PR anfordern",
 	},
 });

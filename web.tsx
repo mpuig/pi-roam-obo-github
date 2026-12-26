@@ -8,6 +8,7 @@ import { Button, Chip, Stack, Text } from "@earendil-works/elanor-react";
 import { defineFacet, Translations } from "@earendil-works/pi-roam/v1";
 import {
 	CallSplitIcon,
+	CheckRow,
 	ErrorLine,
 	type RequestFormProps,
 	requestForm,
@@ -16,7 +17,8 @@ import {
 	useAction,
 	useMessages,
 } from "@earendil-works/pi-roam/v1/web";
-import { GithubDraftKind, GithubDraftView, PublishDraftRequest } from "./contract.ts";
+import { switchesPage } from "@earendil-works/pi-roam/v1/web/harness";
+import { GITHUB_SWITCHES, GithubDraftKind, GithubDraftView, GithubToolsKind, PublishDraftRequest } from "./contract.ts";
 import { messages } from "./messages.ts";
 
 const DRAFT_READ = [
@@ -52,6 +54,18 @@ export default defineFacet((_host, self) => {
 	requestForm(self, PublishDraftRequest, PublishDraftForm, {
 		icon: CallSplitIcon,
 		title: messages.message("requestTitle"),
+	});
+	switchesPage(self, GithubToolsKind, {
+		makeRow: CheckRow,
+		title: messages.message("toolsKindTitle"),
+		icon: CallSplitIcon,
+		switches: GITHUB_SWITCHES,
+		note: messages.message("toolsNote"),
+		hiddenLine: messages.message("toolsHidden"),
+		labels: {
+			list_drafts: { label: messages.message("toolListDrafts") },
+			request_publish: { label: messages.message("toolRequestPublish") },
+		},
 	});
 	self.contribute(Translations, messages.translations);
 });

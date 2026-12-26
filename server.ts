@@ -1,10 +1,22 @@
-// The obo.github plugin on the server: serves `PublishDraftRequest` and `GithubDraftKind`.
+// The obo.github plugin on the server: serves `PublishDraftRequest`, `GithubDraftKind`, and `GithubToolsKind`.
 import { bool, defineFacet, nul, obj, str, union } from "@earendil-works/pi-roam/v1";
+import { switchesValue } from "@earendil-works/pi-roam/v1/harness";
 import { serveRequestTypes, thingServer } from "@earendil-works/pi-roam/v1/server";
-import { CleanupStatus, DraftStatus, GithubDraftKind, PublishDraftRequest } from "./contract.ts";
+import { serveToolSwitches } from "@earendil-works/pi-roam/v1/server/harness";
+import {
+	CleanupStatus,
+	DraftStatus,
+	GITHUB_SWITCHES,
+	GithubDraftKind,
+	GithubToolsKind,
+	PublishDraftRequest,
+} from "./contract.ts";
 import type { DraftService } from "./lib/draft-service.ts";
 import { GitHubRefusal, type PublicDraft } from "./lib/types.ts";
 import { githubPlugin } from "./plugin.ts";
+
+/** The GitHub draft tools' switches, a value per thing (`switchesValue`). */
+const GithubSwitches = githubPlugin.thingValue(GithubToolsKind, "switches", switchesValue(GITHUB_SWITCHES));
 
 const DraftStateSchema = obj({
 	draftId: str(),
@@ -82,6 +94,7 @@ function fromPublicDraft(draft: PublicDraft): StoredDraftRecord {
 export function createGithubServerFacet(options: { service?: DraftService } = {}) {
 	const { service } = options;
 	return defineFacet((host, self) => {
+		serveToolSwitches(host, GithubToolsKind, GITHUB_SWITCHES, GithubSwitches);
 		serveRequestTypes(self, [PublishDraftRequest]);
 		thingServer(host, GithubDraftKind, {
 			values: [DraftRecord],
