@@ -40,8 +40,16 @@ import { GitHubRefusal, isFingerprint, isId, isRecord, type PublicDraft } from "
 import { createVaultAuthority } from "./lib/vault-authority.ts";
 import { githubPlugin } from "./plugin.ts";
 
-/** The GitHub draft tools' switches, a value per thing (`switchesValue`). */
-const GithubSwitches = githubPlugin.thingValue(GithubToolsKind, "switches", switchesValue(GITHUB_SWITCHES));
+/** The GitHub draft tools' switches, a value per thing (`switchesValue`), migrated from v1 when `prepare_draft` was added. */
+const baseGithubSwitches = switchesValue(GITHUB_SWITCHES);
+const GithubSwitches = githubPlugin.thingValue(GithubToolsKind, "switches", {
+	...baseGithubSwitches,
+	version: 2,
+	migrate: (old) => {
+		const allowed = new Set<string>([...GITHUB_SWITCHES, "manage"]);
+		return Array.isArray(old) ? old.filter((s): s is string => typeof s === "string" && allowed.has(s)) : [];
+	},
+});
 
 const DraftStateSchema = obj({
 	draftId: str(),
