@@ -1,40 +1,68 @@
-// The obo.github plugin on a session's worker: exposes `obo__github__tools__list_drafts` and
-// `obo__github__tools__request_publish` through `GithubToolsKind` (`switchedTools` + `switchesTools`).
-// Agents can only inspect staged drafts in `~/.obo-github` (never tokens) and raise a `PublishDraftRequest`
-// (`obo.github.publish`) in Pi Roam's Inbox for human approval — never pushing or calling GitHub REST APIs directly.
+// The obo.github plugin on a session's worker: exposes `obo__github__tools__list_drafts`,
+// `obo__github__tools__prepare_draft`, and `obo__github__tools__request_publish` through `GithubToolsKind`
+// (`switchedTools` + `switchesTools`).
+// Agents can stage local drafts via the server bridge (never touching VaultAuthority or tokens), inspect staged drafts
+// in `~/.obo-github`, and raise a `PublishDraftRequest` (`obo.github.publish`) in Pi Roam's Inbox for human approval —
+// never pushing or calling GitHub REST APIs directly.
 
 import { homedir } from "node:os";
 import {
 	agentTool,
 	arr,
 	bool,
+	type Context,
+	contribute,
 	defineFacet,
 	described,
 	invalid,
 	nul,
 	obj,
 	opt,
+	type RequestId,
+	type SessionId,
 	SessionRequestReceipt,
 	str,
 	union,
+	Workspace,
+	WorkspaceId,
 } from "@earendil-works/pi-roam/v1";
-import { raiseAsAgents } from "@earendil-works/pi-roam/v1/worker";
-import { answered, defineTool, switchedTools, switchesTools } from "@earendil-works/pi-roam/v1/worker/harness";
-import { CleanupStatus, DraftStatus, GITHUB_SWITCHES, GithubToolsKind, PublishDraftRequest } from "./contract.ts";
+import { chord, raiseAsAgents, WorkerRuntime } from "@earendil-works/pi-roam/v1/worker";
+import {
+	answered,
+	defineTool,
+	makeAsAgents,
+	switchedTools,
+	switchesTools,
+} from "@earendil-works/pi-roam/v1/worker/harness";
+import {
+	CleanupStatus,
+	DraftStatus,
+	GITHUB_SWITCHES,
+	GithubDraftKind,
+	GithubToolsKind,
+	PublishDraftRequest,
+} from "./contract.ts";
+import { GithubBridge, type PreparedDraftResult } from "./lib/bridge.ts";
+import { validateSourceDir } from "./lib/source-copy.ts";
 import { githubStore } from "./lib/store.ts";
-import { type Draft, isId, publicDraft } from "./lib/types.ts";
+import { type Draft, GitHubRefusal, isId, isRepo, isTitle, publicDraft } from "./lib/types.ts";
+import { githubPlugin } from "./plugin.ts";
 
 /** The namespace's one line in every request's `codemode` section. */
 export const GITHUB_TOOLS_DESCRIPTION =
-	"Inspect staged GitHub draft PRs in ~/.obo-github and request human approval in Pi Roam's Inbox to publish them.";
+	"Stage local GitHub draft PRs, inspect staged drafts in ~/.obo-github, and request human approval in Pi Roam's Inbox to publish them.";
 
 /** On-demand instructions (`api("obo__github__tools")`), kept under code mode's 400-character limit. */
 export const GITHUB_TOOLS_INSTRUCTIONS =
-	"Call list_drafts to inspect staged drafts and their ids. Call request_publish with a pending draftId to raise " +
-	"a human approval request in Pi Roam's Inbox; agents never push or call the GitHub API directly.";
+	"Call list_drafts to inspect staged drafts. Call prepare_draft with repo and sourceDir to stage local changes " +
+	"without pushing. Call request_publish with a pending draftId to raise a human approval request in Pi Roam's " +
+	"Inbox; agents never push or call the GitHub API directly.";
 
 /** Installed tool name for listing staged drafts. */
 export const LIST_DRAFTS_TOOL = agentTool(GithubToolsKind.name, "list_drafts");
+
+/** Installed tool name for staging a local draft PR from a working directory. */
+export const PREPARE_DRAFT_TOOL = agentTool(GithubToolsKind.name, "prepare_draft");
 
 /** Installed tool name for requesting human publish approval in the Inbox. */
 export const REQUEST_PUBLISH_TOOL = agentTool(GithubToolsKind.name, "request_publish");
@@ -57,6 +85,19 @@ const ListDraftsAnswer = obj({
 	drafts: arr(DraftSummary),
 });
 
+/** Output schema of `obo__github__tools__prepare_draft`. */
+const PrepareDraftAnswer = obj({
+	id: str(),
+	repo: str(),
+	title: str(),
+	headBranch: str(),
+	baseBranch: str(),
+	status: DraftStatus,
+	diffStat: str(),
+	diffTruncated: bool(),
+	fingerprint: str(),
+});
+
 function summarizeDraft(draft: Draft) {
 	const pub = publicDraft(draft);
 	return {
@@ -75,14 +116,80 @@ function summarizeDraft(draft: Draft) {
 export type GithubToolsOptions = {
 	readonly home?: () => string;
 	readonly now?: () => number;
+	readonly session?: SessionId;
 	readonly raise?: typeof raiseAsAgents;
+	readonly prepareDraft?: (
+		args: { repo: string; title?: string; sourceDir: string; connectionId?: string },
+		context: Context,
+	) => Promise<PreparedDraftResult>;
+	readonly trackApproval?: (
+		args: { request: RequestId; draftId: string; fingerprint: string },
+		context: Context,
+	) => Promise<void>;
+	readonly makeDraftThing?: (
+		args: { draft: PreparedDraftResult; workspace?: WorkspaceId },
+		context: Context,
+	) => Promise<void>;
 };
 
-/** Builds the obo.github agent tools (`list_drafts` and `request_publish`). */
+/** Builds the obo.github agent tools (`list_drafts`, `prepare_draft`, and `request_publish`). */
 export function githubTools(options: GithubToolsOptions = {}) {
 	const resolveHome = options.home ?? homedir;
 	const now = options.now ?? Date.now;
 	const raise = options.raise ?? raiseAsAgents;
+
+	const prepareDraftOnServer: NonNullable<GithubToolsOptions["prepareDraft"]> =
+		options.prepareDraft ??
+		(async (args, context) =>
+			chord(async (ctx) => {
+				const bridge = await ctx.get(GithubBridge, {});
+				return bridge.prepareDraft(args, ctx);
+			}, context));
+
+	const trackApprovalOnServer: NonNullable<GithubToolsOptions["trackApproval"]> | undefined =
+		options.trackApproval ??
+		(options.raise === undefined
+			? async (args, context) => {
+					await chord(async (ctx) => {
+						const bridge = await ctx.get(GithubBridge, {});
+						await bridge.trackApproval(args, ctx);
+					}, context);
+				}
+			: undefined);
+
+	const makeDraftThingInWorkspace: NonNullable<GithubToolsOptions["makeDraftThing"]> =
+		options.makeDraftThing ??
+		(async ({ draft, workspace }, context) => {
+			const hereWorkspace = (options.session ?? workspace) as WorkspaceId | undefined;
+			if (!hereWorkspace) return;
+			await chord(async (ctx) => {
+				const here = await ctx.get(Workspace, { workspace: hereWorkspace });
+				await makeAsAgents(
+					here,
+					workspace,
+					GithubDraftKind,
+					{
+						name: draft.title,
+						input: {
+							draftId: draft.id,
+							repo: draft.repo,
+							title: draft.title,
+							headBranch: draft.headBranch,
+							baseBranch: draft.baseBranch,
+							diffStat: draft.diffStat,
+							diffPreview: draft.diffPreview,
+							diffTruncated: draft.diffTruncated,
+							fingerprint: draft.fingerprint,
+							status: draft.status,
+							prUrl: null,
+							reconciliationRequired: false,
+							cleanupStatus: draft.cleanupStatus,
+						},
+					},
+					ctx,
+				);
+			}, context);
+		});
 
 	const listDraftsTool = defineTool({
 		name: LIST_DRAFTS_TOOL,
@@ -98,6 +205,64 @@ export function githubTools(options: GithubToolsOptions = {}) {
 			const drafts = await githubStore(resolveHome()).read();
 			const filtered = status === undefined ? drafts : drafts.filter((draft) => draft.status === status);
 			return answered({ drafts: filtered.map(summarizeDraft) });
+		},
+	});
+
+	const prepareDraftTool = defineTool({
+		name: PREPARE_DRAFT_TOOL,
+		description:
+			"Stages a local GitHub draft PR from a working directory without pushing. Copies working files (excluding " +
+			".git, node_modules, .env*) into an isolated candidate workspace on the server, computes diffStat, a 16 KiB " +
+			"diffPreview, and SHA-256 fingerprint, and places a GithubDraftKind card in the session or workspace.",
+		parameters: obj({
+			repo: described(str({ min: 3, max: 200 }), "GitHub repository in owner/name format."),
+			title: opt(described(str({ min: 1, max: 256 }), "Optional draft PR title.")),
+			sourceDir: described(str({ min: 1, max: 1024 }), "Absolute path to the local working directory."),
+			connectionId: opt(described(str({ max: 64 }), "Optional GitHub vault connection id.")),
+			workspace: opt(described(WorkspaceId, "Optional workspace id to place the draft card thing in.")),
+		}),
+		structuredOutputSchema: PrepareDraftAnswer,
+		replay: "unsafe",
+		execute: async ({ repo, title, sourceDir, connectionId, workspace }, _api, context) => {
+			if (!isRepo(repo)) {
+				throw invalid("args", `Invalid GitHub repository: ${repo}`);
+			}
+			if (title !== undefined && !isTitle(title)) {
+				throw invalid("args", "Invalid GitHub draft title.");
+			}
+			if (connectionId !== undefined && !isId(connectionId)) {
+				throw invalid("args", `Invalid GitHub connection id: ${connectionId}`);
+			}
+			let canonicalSource: string;
+			try {
+				canonicalSource = await validateSourceDir(sourceDir, resolveHome());
+			} catch (error) {
+				if (error instanceof GitHubRefusal) {
+					throw invalid("args", error.message);
+				}
+				throw error;
+			}
+			const prepared = await prepareDraftOnServer(
+				{
+					repo,
+					...(title !== undefined && { title }),
+					sourceDir: canonicalSource,
+					...(connectionId !== undefined && { connectionId }),
+				},
+				context,
+			);
+			await makeDraftThingInWorkspace({ draft: prepared, workspace }, context);
+			return answered({
+				id: prepared.id,
+				repo: prepared.repo,
+				title: prepared.title,
+				headBranch: prepared.headBranch,
+				baseBranch: prepared.baseBranch,
+				status: prepared.status,
+				diffStat: prepared.diffStat,
+				diffTruncated: prepared.diffTruncated,
+				fingerprint: prepared.fingerprint,
+			});
 		},
 	});
 
@@ -145,15 +310,28 @@ export function githubTools(options: GithubToolsOptions = {}) {
 				fingerprint: pub.fingerprint,
 			};
 			const reason = why ?? `Publish staged GitHub draft PR "${pub.title}" (${pub.repo} · ${pub.headBranch})`;
-			return answered(await raise(PublishDraftRequest, { input, why: reason }, context));
+			const receipt = await raise(PublishDraftRequest, { input, why: reason }, context);
+			if (trackApprovalOnServer) {
+				await trackApprovalOnServer(
+					{
+						request: receipt.request,
+						draftId: pub.id,
+						fingerprint: pub.fingerprint,
+					},
+					context,
+				);
+			}
+			return answered(receipt);
 		},
 	});
 
-	return [listDraftsTool, requestPublishTool] as const;
+	return [listDraftsTool, prepareDraftTool, requestPublishTool] as const;
 }
 
-export default defineFacet((_host, self) => {
-	switchedTools(self, GithubToolsKind, githubTools());
+export default defineFacet((host, self) => {
+	contribute(host, githubPlugin.id("tools"), (objSelf) =>
+		switchedTools(objSelf, GithubToolsKind, githubTools({ session: objSelf.registry(WorkerRuntime).value.session })),
+	);
 	switchesTools(self, GithubToolsKind, {
 		description: GITHUB_TOOLS_DESCRIPTION,
 		instructions: GITHUB_TOOLS_INSTRUCTIONS,

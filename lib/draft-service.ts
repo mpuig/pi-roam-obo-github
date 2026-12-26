@@ -42,9 +42,21 @@ export type PrepareDraftInput = {
 	signal?: AbortSignal;
 };
 
+export type ResolveSecretRequest = {
+	connectionId: string;
+	assignmentId: string;
+	repo: string;
+	host: "github.com" | "api.github.com";
+	path: string;
+	ttlMs: number;
+};
+
 export type GitHubAuthority = {
 	selectConnection(repo: string, connectionId?: string): Promise<string>;
-	resolveSecret(connectionId: string): string | undefined | Promise<string | undefined>;
+	resolveSecret(
+		connectionId: string,
+		request?: ResolveSecretRequest,
+	): string | undefined | Promise<string | undefined>;
 	registerDependent?: (input: {
 		connectionId: string;
 		id: string;
@@ -157,6 +169,7 @@ export function createDraftService({
 	function issueSingleUseGrant(
 		connectionId: string,
 		assignmentId: string,
+		repo: string,
 		host: "github.com" | "api.github.com",
 		path: string,
 	): JitGrantHandle {
@@ -169,7 +182,15 @@ export function createDraftService({
 			allowedPathPrefixes: [path],
 			maxRequests,
 			ttlMs,
-			secretProvider: (connId) => authority.resolveSecret(connId),
+			secretProvider: (connId) =>
+				authority.resolveSecret(connId, {
+					connectionId: connId,
+					assignmentId,
+					repo,
+					host,
+					path,
+					ttlMs,
+				}),
 		});
 		onGrantIssued?.({
 			grantId: handle.grantId,
@@ -275,7 +296,7 @@ export function createDraftService({
 					await mkdir(workspace, { mode: 0o700 });
 					const opts = { scratch: directory, gitDir: join(directory, "repo.git"), signal: active };
 					const clonePath = `/${repo}.git`;
-					const access = issueSingleUseGrant(selected, id, "github.com", clonePath);
+					const access = issueSingleUseGrant(selected, id, repo, "github.com", clonePath);
 					const { base, baseCommit } = await (async () => {
 						try {
 							return await access.withAuthorizedSecret("github.com", clonePath, async (bearer) =>
@@ -397,7 +418,7 @@ export function createDraftService({
 				async () =>
 					dependent(connectionId, `github-publish-${id}`, signal, async (active) => {
 						const gitPath = `/${repo}.git`;
-						const pushAccess = issueSingleUseGrant(connectionId, id, "github.com", gitPath);
+						const pushAccess = issueSingleUseGrant(connectionId, id, repo, "github.com", gitPath);
 						try {
 							await store.update((entries) => {
 								active.throwIfAborted();
@@ -414,7 +435,7 @@ export function createDraftService({
 						}
 						active.throwIfAborted();
 						const apiPath = `/repos/${repo}/pulls`;
-						const apiAccess = issueSingleUseGrant(connectionId, id, "api.github.com", apiPath);
+						const apiAccess = issueSingleUseGrant(connectionId, id, repo, "api.github.com", apiPath);
 						const receipt = await (async () => {
 							try {
 								return await apiAccess.withAuthorizedSecret("api.github.com", apiPath, async (bearer) => {

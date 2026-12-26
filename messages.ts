@@ -28,9 +28,11 @@ export const messages = githubPlugin.messages({
 		labelBranch: "Branch",
 		labelStatus: "Status",
 		toolsKindTitle: "GitHub drafts",
-		toolsNote: "Agents can inspect staged GitHub draft PRs and request human approval to publish them.",
+		toolsNote:
+			"Agents can stage local GitHub draft PRs, inspect staged drafts, and request human approval to publish them.",
 		toolsHidden: "Disabled here: agents here and below get no GitHub draft tools.",
 		toolListDrafts: "List staged GitHub draft PRs",
+		toolPrepareDraft: "Stage a local GitHub draft PR from a working directory",
 		toolRequestPublish: "Request human approval to publish a draft PR",
 	},
 	de: {
@@ -59,9 +61,10 @@ export const messages = githubPlugin.messages({
 		labelStatus: "Status",
 		toolsKindTitle: "GitHub-Entwürfe",
 		toolsNote:
-			"Agenten können vorbereitete GitHub-Entwurfs-PRs einsehen und eine menschliche Freigabe zum Veröffentlichen anfordern.",
+			"Agenten können lokale GitHub-Entwurfs-PRs vorbereiten, einsehen und eine menschliche Freigabe zum Veröffentlichen anfordern.",
 		toolsHidden: "Hier deaktiviert: Agenten hier und darunter erhalten keine GitHub-Entwurfs-Tools.",
 		toolListDrafts: "Vorbereitete GitHub-Entwurfs-PRs auflisten",
+		toolPrepareDraft: "Lokalen GitHub-Entwurfs-PR aus einem Arbeitsverzeichnis vorbereiten",
 		toolRequestPublish: "Menschliche Freigabe zum Veröffentlichen eines Entwurfs-PR anfordern",
 	},
 });

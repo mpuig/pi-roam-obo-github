@@ -1,24 +1,34 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { BACKGROUND_CONTEXT as context, isChordError, type RequestId, until } from "@earendil-works/pi-roam/v1";
+import {
+	BACKGROUND_CONTEXT as context,
+	defineFacet,
+	isChordError,
+	type RequestId,
+	until,
+	Workspace,
+} from "@earendil-works/pi-roam/v1";
 import { ids, kindServer, within } from "@earendil-works/pi-roam/v1/testing";
-import { GITHUB_SWITCHES, GithubToolsKind, PublishDraftRequest } from "../contract.ts";
+import { withChordHost } from "@earendil-works/pi-roam/v1/worker";
+import { GITHUB_SWITCHES, GithubDraftKind, GithubToolsKind, PublishDraftRequest } from "../contract.ts";
 import { createDraftService, type GitHubAuthority } from "../lib/draft-service.ts";
 import { createGitTransport } from "../lib/transport.ts";
 import { GitHubRefusal } from "../lib/types.ts";
+import { VaultAuthority } from "../lib/vault-authority.ts";
 import { githubPlugin } from "../plugin.ts";
 import { createGithubServerFacet } from "../server.ts";
 import workerFacet, {
 	GITHUB_TOOLS_INSTRUCTIONS,
 	githubTools,
 	LIST_DRAFTS_TOOL,
+	PREPARE_DRAFT_TOOL,
 	REQUEST_PUBLISH_TOOL,
 } from "../worker.ts";
 
@@ -69,12 +79,15 @@ function makeTestAuthority(allowedRepo: string, token = "ghp_neverExposeThisToke
 
 describe("obo.github worker agent tools", () => {
 	it("declares expected tool names, replay modes, switches, and code-mode instructions", () => {
-		const [listTool, requestPublishTool] = githubTools();
-		assert.deepEqual(GITHUB_SWITCHES, ["list_drafts", "request_publish"]);
+		const [listTool, prepareTool, requestPublishTool] = githubTools();
+		assert.deepEqual(GITHUB_SWITCHES, ["list_drafts", "prepare_draft", "request_publish"]);
 		assert.equal(LIST_DRAFTS_TOOL, "obo__github__tools__list_drafts");
+		assert.equal(PREPARE_DRAFT_TOOL, "obo__github__tools__prepare_draft");
 		assert.equal(REQUEST_PUBLISH_TOOL, "obo__github__tools__request_publish");
 		assert.equal(listTool.name, "obo__github__tools__list_drafts");
 		assert.equal(listTool.replay, "safe");
+		assert.equal(prepareTool.name, "obo__github__tools__prepare_draft");
+		assert.equal(prepareTool.replay, "unsafe");
 		assert.equal(requestPublishTool.name, "obo__github__tools__request_publish");
 		assert.equal(requestPublishTool.replay, "unsafe");
 		assert.ok(GITHUB_TOOLS_INSTRUCTIONS.length <= 400);
@@ -194,7 +207,7 @@ describe("obo.github worker agent tools", () => {
 				status: "open" as const,
 			};
 
-			const [, requestPublishTool] = githubTools({
+			const [, , requestPublishTool] = githubTools({
 				home: () => root,
 				now: () => currentNow,
 				raise: async (type, args) => {
@@ -265,6 +278,189 @@ describe("obo.github worker agent tools", () => {
 			assert.equal(raised.length, 1);
 		} finally {
 			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("prepare_draft stages locally from sourceDir without pushing, refuses sensitive paths, and keeps publish human-only", async () => {
+		const root = await mkdtemp(join(tmpdir(), "obo-gh-worker-prep-"));
+		const workRoot = await mkdtemp(join(tmpdir(), "obo-gh-src-"));
+		try {
+			const { bareRepo } = await createLocalRemoteRepo(root);
+			const repo = "Acme/Widget";
+			const connectionId = randomUUID();
+			const token = "ghp_vaultOnlyNeverWorker999";
+
+			const sourceDir = join(workRoot, "repo-work");
+			await mkdir(join(sourceDir, ".git"), { recursive: true });
+			await mkdir(join(sourceDir, "node_modules", "pkg"), { recursive: true });
+			await writeFile(join(sourceDir, ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+			await writeFile(join(sourceDir, "node_modules", "pkg", "index.js"), "module.exports = 1;\n", "utf8");
+			await writeFile(join(sourceDir, ".env.local"), "SECRET=do-not-copy\n", "utf8");
+			await writeFile(join(sourceDir, "README.md"), "# Demo\n\nStaged from sourceDir.\n", "utf8");
+			await writeFile(join(sourceDir, "feature.ts"), "export const staged = true;\n", "utf8");
+
+			const vaultFacet = {
+				name: "obo.vault",
+				facet: defineFacet((host) => {
+					host.serve(VaultAuthority, () => ({
+						listConnections: async () => [],
+						selectConnection: async ({ requiredRepo }) => {
+							assert.equal(requiredRepo, repo);
+							return { connectionId };
+						},
+						consumeJitBearer: async () => ({
+							connectionId,
+							grantId: randomUUID(),
+							bearerToken: token,
+							expiresAt: Date.now() + 30_000,
+						}),
+					}));
+				}),
+			};
+
+			const k = await kindServer(
+				{
+					name: githubPlugin.name,
+					root: ROOT,
+					server: createGithubServerFacet({
+						home: root,
+						git: createGitTransport({ localRemote: bareRepo }),
+					}),
+				},
+				GithubDraftKind,
+				context,
+				[vaultFacet],
+			);
+			try {
+				const session = ids.session("obo-github-prep");
+				const ws = await k.workspace(session);
+				const agentPrincipal = { kind: "worker", session } as const;
+				const [, prepareTool] = githubTools({
+					home: () => root,
+					session,
+				});
+
+				// Sensitive paths are refused before touching the server.
+				const fakeOboVault = join(root, ".obo-vault");
+				await mkdir(fakeOboVault, { recursive: true });
+				await assert.rejects(
+					() => prepareTool.execute({ repo, sourceDir: fakeOboVault }, {} as never, context),
+					(err: unknown) => isChordError(err, "invalid") && /\.obo/i.test(err.message),
+				);
+				await assert.rejects(
+					() => prepareTool.execute({ repo, sourceDir: "/etc" }, {} as never, context),
+					(err: unknown) => isChordError(err, "invalid") && /sensitive/i.test(err.message),
+				);
+				await assert.rejects(
+					() => prepareTool.execute({ repo, sourceDir: "relative/path" }, {} as never, context),
+					(err: unknown) => isChordError(err, "invalid") && /absolute/i.test(err.message),
+				);
+
+				// Escaping symlink inside sourceDir is refused.
+				const escapingDir = join(workRoot, "escaping-src");
+				await mkdir(escapingDir, { recursive: true });
+				await writeFile(join(workRoot, "outside.txt"), "secret\n", "utf8");
+				await symlink(join(workRoot, "outside.txt"), join(escapingDir, "escape.txt"));
+				const workerCtx = withChordHost(k.host, context);
+				await assert.rejects(
+					() => prepareTool.execute({ repo, sourceDir: escapingDir }, {} as never, workerCtx),
+					(err: unknown) => /symlink escaping/i.test(err instanceof Error ? err.message : String(err)),
+				);
+
+				// Valid sourceDir stages locally via GithubBridge and places a GithubDraftKind thing in ws.
+				const createdThings: string[] = [];
+				const [, prepareWithThing] = githubTools({
+					home: () => root,
+					session,
+					makeDraftThing: async ({ draft }) => {
+						const madeId = await k.host.root(
+							async (ctx) => {
+								const here = await ctx.get(Workspace, { workspace: ws });
+								const { thing } = await here.makeThing!(
+									{
+										kind: GithubDraftKind.name,
+										name: draft.title,
+										input: {
+											draftId: draft.id,
+											repo: draft.repo,
+											title: draft.title,
+											headBranch: draft.headBranch,
+											baseBranch: draft.baseBranch,
+											diffStat: draft.diffStat,
+											diffPreview: draft.diffPreview,
+											diffTruncated: draft.diffTruncated,
+											fingerprint: draft.fingerprint,
+											status: draft.status,
+											prUrl: null,
+											reconciliationRequired: false,
+											cleanupStatus: draft.cleanupStatus,
+										},
+									},
+									ctx,
+								);
+								return thing;
+							},
+							context,
+							{ principal: agentPrincipal },
+						);
+						createdThings.push(madeId);
+					},
+				});
+
+				const res = await prepareWithThing.execute(
+					{ repo, title: "Staged from agent", sourceDir, workspace: ws },
+					{} as never,
+					workerCtx,
+				);
+				const out = res.structuredOutput as {
+					id: string;
+					repo: string;
+					title: string;
+					headBranch: string;
+					baseBranch: string;
+					status: string;
+					diffStat: string;
+					diffTruncated: boolean;
+					fingerprint: string;
+				};
+				assert.equal(out.repo, repo);
+				assert.equal(out.title, "Staged from agent");
+				assert.equal(out.baseBranch, "main");
+				assert.match(out.headBranch, /^obo\/[a-f0-9-]{12}$/);
+				assert.equal(out.status, "pending_publish");
+				assert.equal(out.diffTruncated, false);
+				assert.ok(out.diffStat.includes("README.md"));
+				assert.ok(out.diffStat.includes("feature.ts"));
+				assert.ok(!out.diffStat.includes("node_modules"));
+				assert.ok(!out.diffStat.includes(".env.local"));
+				assert.ok(!JSON.stringify(res).includes(token));
+
+				// Bare remote repo must NOT have any pushed obo/* branch.
+				const remoteBranches = await gitCmd(
+					root,
+					"--git-dir",
+					bareRepo,
+					"for-each-ref",
+					"--format=%(refname)",
+					"refs/heads/",
+				);
+				assert.equal(remoteBranches, "refs/heads/main");
+
+				// Draft card thing was created by the agent, and the agent CANNOT call publish/discard/cleanup!
+				assert.equal(createdThings.length, 1);
+				await k.holding(agentPrincipal, ws, createdThings[0] as never, async (ref, ctx) => {
+					assert.equal(ref.publish, undefined);
+					assert.equal(ref.discard, undefined);
+					assert.equal(ref.cleanup, undefined);
+					await until(ref.draftId!, (v) => v === out.id, within("draftId", ctx));
+					await until(ref.status!, (v) => v === "pending_publish", within("status", ctx));
+				});
+			} finally {
+				await k.close();
+			}
+		} finally {
+			await rm(root, { recursive: true, force: true });
+			await rm(workRoot, { recursive: true, force: true });
 		}
 	});
 });

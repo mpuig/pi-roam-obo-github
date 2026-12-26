@@ -64,6 +64,7 @@ export default defineFacet((_host, self) => {
 		hiddenLine: messages.message("toolsHidden"),
 		labels: {
 			list_drafts: { label: messages.message("toolListDrafts") },
+			prepare_draft: { label: messages.message("toolPrepareDraft") },
 			request_publish: { label: messages.message("toolRequestPublish") },
 		},
 	});

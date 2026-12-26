@@ -3,11 +3,12 @@
 //   fingerprint, reconciliation fence, cleanup status, and human-only publish/discard/cleanup actions.
 // - `PublishDraftRequest` (`obo.github.publish`): raised by agents, answered by a Participant or above in Pi Roam's
 //   native Inbox (desktop & mobile) with a collapsible "Show diff" preview.
-// - `GithubToolsKind` (`obo.github.tools`): switchable agent toolset (`list_drafts`, `request_publish`), seeded in Pi.
+// - `GithubToolsKind` (`obo.github.tools`): switchable agent toolset (`list_drafts`, `prepare_draft`,
+//   `request_publish`), seeded in Pi.
 
 import {
-	admin,
 	bool,
+	editor,
 	type IdOf,
 	method,
 	nul,
@@ -27,7 +28,7 @@ import { githubPlugin } from "./plugin.ts";
 export { messages } from "./messages.ts";
 
 /** The obo.github agent tools' switches, in the order Settings shows them. */
-export const GITHUB_SWITCHES = ["list_drafts", "request_publish"] as const;
+export const GITHUB_SWITCHES = ["list_drafts", "prepare_draft", "request_publish"] as const;
 
 /** The obo.github agent tools: one switch per tool; Use gives the agents those switched on. */
 export const GithubToolsKind = githubPlugin.thing("tools", toolSwitches(GITHUB_SWITCHES, "GitHub drafts"));
@@ -47,7 +48,7 @@ export const GithubDraftView = githubPlugin.view("draft");
 /** A staged GitHub draft PR (`obo.github.draft`). */
 export const GithubDraftKind = githubPlugin.thing("draft", {
 	version: 1,
-	make: { atLeast: admin },
+	make: { atLeast: editor },
 	state: {
 		draftId: str(),
 		repo: str(),

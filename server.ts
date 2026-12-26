@@ -1,7 +1,28 @@
-// The obo.github plugin on the server: serves `PublishDraftRequest`, `GithubDraftKind`, and `GithubToolsKind`.
-import { bool, defineFacet, nul, obj, str, union } from "@earendil-works/pi-roam/v1";
+// The obo.github plugin on the server: serves `PublishDraftRequest`, `GithubDraftKind`, `GithubToolsKind`,
+// and the internal `GithubBridge` (for server-side draft staging and Inbox approval settlement via `VaultAuthority`).
+
+import { AsyncLocalStorage } from "node:async_hooks";
+import { homedir } from "node:os";
+import {
+	allow,
+	BACKGROUND_CONTEXT,
+	bool,
+	type Ctx,
+	constant,
+	defineFacet,
+	deny,
+	type IdOf,
+	invalid,
+	nul,
+	obj,
+	type PiRoamPrincipal,
+	type RequestId,
+	str,
+	union,
+	until,
+} from "@earendil-works/pi-roam/v1";
 import { switchesValue } from "@earendil-works/pi-roam/v1/harness";
-import { serveRequestTypes, thingServer } from "@earendil-works/pi-roam/v1/server";
+import { RequestOutcomeOf, ServerRuntime, serveRequestTypes, thingServer } from "@earendil-works/pi-roam/v1/server";
 import { serveToolSwitches } from "@earendil-works/pi-roam/v1/server/harness";
 import {
 	CleanupStatus,
@@ -11,8 +32,12 @@ import {
 	GithubToolsKind,
 	PublishDraftRequest,
 } from "./contract.ts";
-import type { DraftService } from "./lib/draft-service.ts";
-import { GitHubRefusal, type PublicDraft } from "./lib/types.ts";
+import { GithubBridge } from "./lib/bridge.ts";
+import { createDraftService, type DraftService } from "./lib/draft-service.ts";
+import { copySourceToWorkspace, validateSourceDir } from "./lib/source-copy.ts";
+import type { createGitTransport } from "./lib/transport.ts";
+import { GitHubRefusal, isFingerprint, isId, isRecord, type PublicDraft } from "./lib/types.ts";
+import { createVaultAuthority } from "./lib/vault-authority.ts";
 import { githubPlugin } from "./plugin.ts";
 
 /** The GitHub draft tools' switches, a value per thing (`switchesValue`). */
@@ -91,15 +116,190 @@ function fromPublicDraft(draft: PublicDraft): StoredDraftRecord {
 	};
 }
 
-export function createGithubServerFacet(options: { service?: DraftService } = {}) {
-	const { service } = options;
+export type GithubServerOptions = {
+	service?: DraftService;
+	home?: string;
+	git?: ReturnType<typeof createGitTransport>;
+	fetcher?: typeof fetch;
+};
+
+export function createGithubServerFacet(options: GithubServerOptions = {}) {
+	const activeCtx = new AsyncLocalStorage<Ctx<PiRoamPrincipal>>();
+	const home = options.home ?? process.env.OBO_GITHUB_HOME ?? homedir();
+	const explicitService = options.service;
+	const service =
+		explicitService ??
+		createDraftService({
+			home,
+			authority: createVaultAuthority(() => activeCtx.getStore()),
+			...(options.git && { git: options.git }),
+			...(options.fetcher && { fetcher: options.fetcher }),
+		});
+
+	const draftThings = new Map<string, Set<IdOf<typeof GithubDraftKind>>>();
+	const trackedRequests = new Set<string>();
+
+	function rememberDraftThing(draftId: string, thing: IdOf<typeof GithubDraftKind>): void {
+		if (!draftId) return;
+		let set = draftThings.get(draftId);
+		if (!set) {
+			set = new Set();
+			draftThings.set(draftId, set);
+		}
+		set.add(thing);
+	}
+
+	async function syncDraftThings(draftId: string, updated: PublicDraft, ctx: Ctx<PiRoamPrincipal>): Promise<void> {
+		const things = draftThings.get(draftId);
+		if (!things || things.size === 0) return;
+		const nextRecord = fromPublicDraft(updated);
+		for (const thing of things) {
+			await DraftRecord.start(thing, nextRecord, ctx).catch(() => undefined);
+		}
+	}
+
+	async function hasDraftInService(draftId: string): Promise<boolean> {
+		if (explicitService) return true;
+		if (!isId(draftId)) return false;
+		try {
+			return (await service.list()).some((item) => item.id === draftId);
+		} catch {
+			return false;
+		}
+	}
+
 	return defineFacet((host, self) => {
 		serveToolSwitches(host, GithubToolsKind, GITHUB_SWITCHES, GithubSwitches);
 		serveRequestTypes(self, [PublishDraftRequest]);
+		host.serve(
+			GithubBridge,
+			(_params, _principal, _admitted, objSelf) => {
+				const runtime = objSelf.registry(ServerRuntime);
+				return {
+					prepareDraft: async ({ repo, title, sourceDir, connectionId }, ctx) => {
+						let canonicalSource: string;
+						try {
+							canonicalSource = await validateSourceDir(sourceDir, home);
+						} catch (error) {
+							if (error instanceof GitHubRefusal && error.status === 400) {
+								throw invalid("args", error.message);
+							}
+							throw error;
+						}
+						try {
+							const prepared = await activeCtx.run(ctx, () =>
+								service.prepareDraft({
+									repo,
+									...(title !== undefined && { title }),
+									...(connectionId !== undefined && { connectionId }),
+									prepareWorkspace: ({ workspace, signal }) =>
+										copySourceToWorkspace(canonicalSource, workspace, signal),
+									...(ctx.abortSignal && { signal: ctx.abortSignal }),
+								}),
+							);
+							return {
+								id: prepared.id,
+								repo: prepared.repo,
+								title: prepared.title,
+								headBranch: prepared.headBranch,
+								baseBranch: prepared.baseBranch,
+								diffStat: prepared.diffStat,
+								diffPreview: prepared.diffPreview ?? "",
+								diffTruncated: prepared.diffTruncated ?? false,
+								fingerprint: prepared.fingerprint,
+								status: prepared.status,
+								cleanupStatus: prepared.cleanupStatus,
+							};
+						} catch (error) {
+							if (error instanceof GitHubRefusal && error.status === 400) {
+								throw invalid("args", error.message);
+							}
+							throw error;
+						}
+					},
+					trackApproval: async ({ request, draftId, fingerprint }) => {
+						if (!isId(draftId) || !isFingerprint(fingerprint)) {
+							throw invalid("args", "Invalid draftId or fingerprint.");
+						}
+						const pending = (await service.list()).find(
+							(item) =>
+								item.id === draftId &&
+								item.fingerprint === fingerprint &&
+								item.status === "pending_publish" &&
+								!("reconciliationRequired" in item && item.reconciliationRequired),
+						);
+						if (!pending) {
+							throw invalid("args", `Pending GitHub draft not found for exact fingerprint: ${draftId}`);
+						}
+						if (trackedRequests.has(request)) {
+							return { tracked: true };
+						}
+						const serverHost = runtime.value.host;
+						if (!serverHost) {
+							return { tracked: false };
+						}
+						trackedRequests.add(request);
+						void serverHost
+							.root(async (rootCtx) => {
+								try {
+									const outcomeRef = await rootCtx.get(RequestOutcomeOf, { request: request as RequestId });
+									const settled = await until(outcomeRef.outcome, (value) => value.kind !== "open", rootCtx);
+									if (
+										settled.kind === "resolved" &&
+										isRecord(settled.result) &&
+										typeof settled.result.publish === "boolean"
+									) {
+										const shouldPublish = settled.result.publish;
+										try {
+											const updated = await activeCtx.run(rootCtx, () =>
+												shouldPublish
+													? service.publishDraft({
+															draftId,
+															fingerprint,
+															...(rootCtx.abortSignal && { signal: rootCtx.abortSignal }),
+														})
+													: service.discardDraft({
+															draftId,
+															fingerprint,
+															...(rootCtx.abortSignal && { signal: rootCtx.abortSignal }),
+														}),
+											);
+											await syncDraftThings(draftId, updated, rootCtx);
+										} catch {
+											const latest = (await service.list().catch(() => [])).find(
+												(item) => item.id === draftId,
+											);
+											if (latest) {
+												await syncDraftThings(draftId, latest, rootCtx);
+											}
+										}
+									}
+								} finally {
+									trackedRequests.delete(request);
+								}
+							}, BACKGROUND_CONTEXT)
+							.catch(() => {
+								trackedRequests.delete(request);
+							});
+						return { tracked: true };
+					},
+				};
+			},
+			{
+				admit: (_params, principal) =>
+					principal.kind === "worker" || principal.kind === "server"
+						? constant(allow({}))
+						: constant(deny("obo.github: workers only")),
+			},
+		);
+
 		thingServer(host, GithubDraftKind, {
 			values: [DraftRecord],
 			implement: ({ thing, self: thingSelf }) => {
 				const record = DraftRecord.at(thingSelf, thing);
+				thingSelf.on(record.value, ({ value }) => {
+					if (value.draftId) rememberDraftThing(value.draftId, thing);
+				});
 				return {
 					draftId: () => thingSelf.derive([record.value], ([r]) => r.draftId),
 					repo: () => thingSelf.derive([record.value], ([r]) => r.repo),
@@ -116,15 +316,20 @@ export function createGithubServerFacet(options: { service?: DraftService } = {}
 					cleanupStatus: () => thingSelf.derive([record.value], ([r]) => r.cleanupStatus),
 					publish: async ({ fingerprint }, ctx) => {
 						const current = record.value.value;
-						if (service) {
+						if (await hasDraftInService(current.draftId)) {
 							try {
-								const published = await service.publishDraft({
-									draftId: current.draftId,
-									fingerprint,
-								});
+								const published = await activeCtx.run(ctx, () =>
+									service.publishDraft({
+										draftId: current.draftId,
+										fingerprint,
+										...(ctx.abortSignal && { signal: ctx.abortSignal }),
+									}),
+								);
 								return await record.update(() => fromPublicDraft(published), ctx);
 							} catch (error) {
-								const latest = (await service.list()).find((item) => item.id === current.draftId);
+								const latest = (await service.list().catch(() => [])).find(
+									(item) => item.id === current.draftId,
+								);
 								if (latest) await record.update(() => fromPublicDraft(latest), ctx);
 								throw error;
 							}
@@ -153,15 +358,20 @@ export function createGithubServerFacet(options: { service?: DraftService } = {}
 					},
 					discard: async ({ fingerprint }, ctx) => {
 						const current = record.value.value;
-						if (service) {
+						if (await hasDraftInService(current.draftId)) {
 							try {
-								const discarded = await service.discardDraft({
-									draftId: current.draftId,
-									fingerprint,
-								});
+								const discarded = await activeCtx.run(ctx, () =>
+									service.discardDraft({
+										draftId: current.draftId,
+										fingerprint,
+										...(ctx.abortSignal && { signal: ctx.abortSignal }),
+									}),
+								);
 								return await record.update(() => fromPublicDraft(discarded), ctx);
 							} catch (error) {
-								const latest = (await service.list()).find((item) => item.id === current.draftId);
+								const latest = (await service.list().catch(() => [])).find(
+									(item) => item.id === current.draftId,
+								);
 								if (latest) await record.update(() => fromPublicDraft(latest), ctx);
 								throw error;
 							}
@@ -185,8 +395,8 @@ export function createGithubServerFacet(options: { service?: DraftService } = {}
 					},
 					cleanup: async (ctx) => {
 						const current = record.value.value;
-						if (service) {
-							const cleaned = await service.cleanupDraft({ draftId: current.draftId });
+						if (await hasDraftInService(current.draftId)) {
+							const cleaned = await activeCtx.run(ctx, () => service.cleanupDraft({ draftId: current.draftId }));
 							return record.update(() => fromPublicDraft(cleaned), ctx);
 						}
 						if (current.status === "pending_publish") {
@@ -213,6 +423,7 @@ export function createGithubServerFacet(options: { service?: DraftService } = {}
 					cleanupStatus: input.cleanupStatus ?? EMPTY_DRAFT.cleanupStatus,
 				};
 				await DraftRecord.start(thing, initial, ctx);
+				rememberDraftThing(initial.draftId, thing);
 			},
 		});
 	});

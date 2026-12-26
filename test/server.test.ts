@@ -1,19 +1,22 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { BACKGROUND_CONTEXT as context, until } from "@earendil-works/pi-roam/v1";
-import { kindServer, within } from "@earendil-works/pi-roam/v1/testing";
-import { GithubDraftKind } from "../contract.ts";
+import { BACKGROUND_CONTEXT as context, defineFacet, Request, type SessionId, until } from "@earendil-works/pi-roam/v1";
+import { raiseAsServer, Things } from "@earendil-works/pi-roam/v1/server";
+import { ids, kindServer, within } from "@earendil-works/pi-roam/v1/testing";
+import { GithubDraftKind, PublishDraftRequest } from "../contract.ts";
+import { GithubBridge } from "../lib/bridge.ts";
 import { createDraftService, type GitHubAuthority, type IssuedGrantEvent } from "../lib/draft-service.ts";
 import { createJitGrantManager } from "../lib/jit-grant.ts";
 import { classifyGitFailure, createGitTransport, scrubGitStderr } from "../lib/transport.ts";
 import { diffPreviewLimit, GitHubRefusal, isFingerprint } from "../lib/types.ts";
+import { VaultAuthority } from "../lib/vault-authority.ts";
 import { githubPlugin } from "../plugin.ts";
 import { createGithubServerFacet } from "../server.ts";
 
@@ -546,6 +549,290 @@ describe("obo.github Pi Roam kindServer", () => {
 		} finally {
 			await k.close();
 			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("wires VaultAuthority by default and settles PublishDraftRequest approvals & declines from the Inbox", async () => {
+		const root = await mkdtemp(join(tmpdir(), "obo-gh-vault-inbox-"));
+		const workRoot = await mkdtemp(join(tmpdir(), "obo-gh-vault-src-"));
+		const { bareRepo } = await createLocalRemoteRepo(root);
+		const repo = "Acme/Widget";
+		const connectionId = randomUUID();
+		const token = "ghp_vaultJitTokenSecret777";
+		const jitCalls: Array<{ host: string; path: string; requiredRepo?: string }> = [];
+
+		const vaultFacet = {
+			name: "obo.vault",
+			facet: defineFacet((host) => {
+				host.serve(VaultAuthority, () => ({
+					listConnections: async () => [
+						{
+							id: connectionId,
+							provider: "github" as const,
+							account: "acme-bot",
+							allowedScopes: ["repo"],
+							allowedRepos: [repo],
+							allowDraftOnly: true,
+							status: "active" as const,
+						},
+					],
+					selectConnection: async ({ provider, requiredScope, requiredRepo }) => {
+						assert.equal(provider, "github");
+						assert.equal(requiredScope, "repo");
+						assert.equal(requiredRepo, repo);
+						return { connectionId };
+					},
+					consumeJitBearer: async ({ host: h, path: p, requiredRepo }) => {
+						jitCalls.push({ host: h, path: p, requiredRepo });
+						return {
+							connectionId,
+							grantId: randomUUID(),
+							bearerToken: token,
+							expiresAt: Date.now() + 30_000,
+						};
+					},
+				}));
+			}),
+		};
+
+		const k = await kindServer(
+			{
+				name: githubPlugin.name,
+				root: ROOT,
+				server: createGithubServerFacet({
+					home: root,
+					git: createGitTransport({ localRemote: bareRepo }),
+					fetcher: async () =>
+						new Response(
+							JSON.stringify({
+								number: 77,
+								html_url: "https://github.com/acme/widget/pull/77",
+								draft: true,
+							}),
+							{ status: 201, headers: { "content-type": "application/json" } },
+						),
+				}),
+			},
+			GithubDraftKind,
+			context,
+			[vaultFacet],
+		);
+		try {
+			const session = ids.session("obo-github-inbox");
+			const ws = await k.workspace(session);
+			const approver = await k.person("Approver", ws);
+			const worker = { kind: "worker", session } as const;
+
+			// Persons are denied access to GithubBridge (workers/server only).
+			await assert.rejects(() =>
+				k.host.root(
+					async (ctx) => {
+						await ctx.get(GithubBridge, {});
+					},
+					context,
+					{ principal: approver },
+				),
+			);
+
+			// 1) Approve flow: prepareDraft via GithubBridge -> raise PublishDraftRequest -> human answers { publish: true }.
+			const srcApprove = join(workRoot, "approve-src");
+			await mkdir(srcApprove, { recursive: true });
+			await writeFile(join(srcApprove, "README.md"), "# Demo\n\nApproved via Inbox.\n", "utf8");
+
+			const prepared = await k.host.root(
+				async (ctx) => {
+					const bridge = await ctx.get(GithubBridge, {});
+					return bridge.prepareDraft({ repo, title: "Inbox approved PR", sourceDir: srcApprove }, ctx);
+				},
+				context,
+				{ principal: worker },
+			);
+
+			const draftThing = await k.thingIn(ws, prepared.title, {
+				draftId: prepared.id,
+				repo: prepared.repo,
+				title: prepared.title,
+				headBranch: prepared.headBranch,
+				baseBranch: prepared.baseBranch,
+				diffStat: prepared.diffStat,
+				diffPreview: prepared.diffPreview,
+				diffTruncated: prepared.diffTruncated,
+				fingerprint: prepared.fingerprint,
+				status: prepared.status,
+				prUrl: null,
+				reconciliationRequired: false,
+				cleanupStatus: prepared.cleanupStatus,
+			});
+			await k.role(ws, draftThing, { kind: "person", person: approver.person }, "participant");
+
+			const raised = await k.host.root(async (ctx) => {
+				const things = await ctx.get(Things, {});
+				return raiseAsServer(
+					things,
+					PublishDraftRequest,
+					{
+						workspace: ws,
+						input: {
+							draftId: prepared.id,
+							repo: prepared.repo,
+							title: prepared.title,
+							headBranch: prepared.headBranch,
+							diffStat: prepared.diffStat,
+							diffPreview: prepared.diffPreview,
+							diffTruncated: prepared.diffTruncated,
+							fingerprint: prepared.fingerprint,
+						},
+						why: "Please approve this draft PR",
+						by: { kind: "agent", session: ws as unknown as SessionId },
+					},
+					ctx,
+				);
+			}, context);
+
+			jitCalls.length = 0;
+
+			await k.host.root(
+				async (ctx) => {
+					const bridge = await ctx.get(GithubBridge, {});
+					const tracked = await bridge.trackApproval(
+						{
+							request: raised.request,
+							draftId: prepared.id,
+							fingerprint: prepared.fingerprint,
+						},
+						ctx,
+					);
+					assert.equal(tracked.tracked, true);
+				},
+				context,
+				{ principal: worker },
+			);
+
+			// Human answers { publish: true } in Pi Roam's Inbox.
+			await k.host.root(
+				async (ctx) => {
+					const req = await ctx.get(Request, { request: raised.request });
+					await req.answer!({ answer: { publish: true } }, ctx);
+				},
+				context,
+				{ principal: approver },
+			);
+
+			// Server automatically publishes using VaultAuthority JIT tokens and updates the GithubDraftKind thing!
+			await k.holding(approver, ws, draftThing, async (ref, ctx) => {
+				await until(ref.status!, (v) => v === "published", within("inbox published status", ctx));
+				await until(ref.prUrl!, (v) => v === "https://github.com/acme/widget/pull/77", within("inbox prUrl", ctx));
+				await until(ref.cleanupStatus!, (v) => v === "complete", within("inbox cleanupStatus", ctx));
+			});
+
+			assert.deepEqual(jitCalls, [
+				{ host: "github.com", path: `/${repo}.git`, requiredRepo: repo },
+				{ host: "api.github.com", path: `/repos/${repo}/pulls`, requiredRepo: repo },
+			]);
+
+			const remoteRef = await gitCmd(
+				root,
+				"--git-dir",
+				bareRepo,
+				"rev-parse",
+				"--verify",
+				`refs/heads/${prepared.headBranch}`,
+			);
+			assert.match(remoteRef, /^[a-f0-9]{40}$/);
+
+			// 2) Reject flow: human answers { publish: false } -> server discards draft without pushing.
+			const srcDiscard = join(workRoot, "discard-src");
+			await mkdir(srcDiscard, { recursive: true });
+			await writeFile(join(srcDiscard, "README.md"), "# Demo\n\nDiscarded via Inbox.\n", "utf8");
+
+			const prepared2 = await k.host.root(
+				async (ctx) => {
+					const bridge = await ctx.get(GithubBridge, {});
+					return bridge.prepareDraft({ repo, title: "Inbox discarded PR", sourceDir: srcDiscard }, ctx);
+				},
+				context,
+				{ principal: worker },
+			);
+
+			const draftThing2 = await k.thingIn(ws, prepared2.title, {
+				draftId: prepared2.id,
+				repo: prepared2.repo,
+				title: prepared2.title,
+				headBranch: prepared2.headBranch,
+				baseBranch: prepared2.baseBranch,
+				diffStat: prepared2.diffStat,
+				diffPreview: prepared2.diffPreview,
+				diffTruncated: prepared2.diffTruncated,
+				fingerprint: prepared2.fingerprint,
+				status: prepared2.status,
+				prUrl: null,
+				reconciliationRequired: false,
+				cleanupStatus: prepared2.cleanupStatus,
+			});
+			await k.role(ws, draftThing2, { kind: "person", person: approver.person }, "participant");
+
+			const raised2 = await k.host.root(async (ctx) => {
+				const things = await ctx.get(Things, {});
+				return raiseAsServer(
+					things,
+					PublishDraftRequest,
+					{
+						workspace: ws,
+						input: {
+							draftId: prepared2.id,
+							repo: prepared2.repo,
+							title: prepared2.title,
+							headBranch: prepared2.headBranch,
+							diffStat: prepared2.diffStat,
+							diffPreview: prepared2.diffPreview,
+							diffTruncated: prepared2.diffTruncated,
+							fingerprint: prepared2.fingerprint,
+						},
+						why: "Please review",
+						by: { kind: "agent", session: ws as unknown as SessionId },
+					},
+					ctx,
+				);
+			}, context);
+
+			await k.host.root(
+				async (ctx) => {
+					const bridge = await ctx.get(GithubBridge, {});
+					await bridge.trackApproval(
+						{
+							request: raised2.request,
+							draftId: prepared2.id,
+							fingerprint: prepared2.fingerprint,
+						},
+						ctx,
+					);
+				},
+				context,
+				{ principal: worker },
+			);
+
+			await k.host.root(
+				async (ctx) => {
+					const req = await ctx.get(Request, { request: raised2.request });
+					await req.answer!({ answer: { publish: false } }, ctx);
+				},
+				context,
+				{ principal: approver },
+			);
+
+			await k.holding(approver, ws, draftThing2, async (ref, ctx) => {
+				await until(ref.status!, (v) => v === "discarded", within("inbox discarded status", ctx));
+				await until(ref.cleanupStatus!, (v) => v === "complete", within("inbox discarded cleanup", ctx));
+			});
+
+			// Second branch must NOT exist on the remote.
+			await assert.rejects(() =>
+				gitCmd(root, "--git-dir", bareRepo, "rev-parse", "--verify", `refs/heads/${prepared2.headBranch}`),
+			);
+		} finally {
+			await k.close();
+			await rm(root, { recursive: true, force: true });
+			await rm(workRoot, { recursive: true, force: true });
 		}
 	});
 });
