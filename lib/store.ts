@@ -17,7 +17,7 @@ function valid(state: unknown): state is Draft[] {
 	);
 }
 
-async function optionalStat(path: string): Promise<Stats | undefined> {
+export async function optionalStat(path: string): Promise<Stats | undefined> {
 	try {
 		return await lstat(path);
 	} catch (error) {
@@ -38,7 +38,26 @@ async function resolveTrustedHome(home: string, uid: number | undefined): Promis
 	}
 }
 
-async function writePrivateJsonAtomic(target: string, text: string): Promise<void> {
+export async function resolveGithubStateDir(
+	home: string,
+	create: boolean,
+): Promise<{ root: string; uid: number } | undefined> {
+	const uid = process.getuid?.();
+	const canonical = await resolveTrustedHome(home, uid);
+	if (uid === undefined || !canonical) throw unavailable();
+	const root = join(canonical, ".obo-github");
+	if (create) {
+		await mkdir(root, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+			if (error.code !== "EEXIST") throw error;
+		});
+	}
+	const stat = await optionalStat(root);
+	if (!stat && !create) return undefined;
+	if (!stat?.isDirectory() || stat.uid !== uid || (stat.mode & 0o7777) !== 0o700) throw unavailable();
+	return { root, uid };
+}
+
+export async function writePrivateJsonAtomic(target: string, text: string): Promise<void> {
 	const temp = join(dirname(target), `.state-${randomUUID()}.tmp`);
 	const handle = await open(
 		temp,
@@ -62,7 +81,7 @@ async function writePrivateJsonAtomic(target: string, text: string): Promise<voi
 	}
 }
 
-async function withLocalStoreLock<T>(
+export async function withLocalStoreLock<T>(
 	lockPath: string,
 	onLocked: () => Error,
 	work: () => Promise<T>,
@@ -90,21 +109,7 @@ async function withLocalStoreLock<T>(
 }
 
 export function githubStore(home: string) {
-	async function directory(create: boolean) {
-		const uid = process.getuid?.();
-		const canonical = await resolveTrustedHome(home, uid);
-		if (uid === undefined || !canonical) throw unavailable();
-		const root = join(canonical, ".obo-github");
-		if (create) {
-			await mkdir(root, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
-				if (error.code !== "EEXIST") throw error;
-			});
-		}
-		const stat = await optionalStat(root);
-		if (!stat && !create) return undefined;
-		if (!stat?.isDirectory() || stat.uid !== uid || (stat.mode & 0o7777) !== 0o700) throw unavailable();
-		return { root, uid };
-	}
+	const directory = (create: boolean) => resolveGithubStateDir(home, create);
 
 	async function read({ root, uid }: { root: string; uid: number }): Promise<Draft[]> {
 		const path = join(root, "state.json");

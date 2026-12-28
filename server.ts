@@ -9,6 +9,7 @@ import {
 	bool,
 	type Ctx,
 	constant,
+	contribute,
 	defineFacet,
 	deny,
 	type IdOf,
@@ -20,6 +21,7 @@ import {
 	str,
 	union,
 	until,
+	withAbortSignal,
 } from "@earendil-works/pi-roam/v1";
 import { switchesValue } from "@earendil-works/pi-roam/v1/harness";
 import { RequestOutcomeOf, ServerRuntime, serveRequestTypes, thingServer } from "@earendil-works/pi-roam/v1/server";
@@ -34,6 +36,7 @@ import {
 } from "./contract.ts";
 import { GithubBridge } from "./lib/bridge.ts";
 import { createDraftService, type DraftService } from "./lib/draft-service.ts";
+import { type PendingApproval, pendingApprovalsStore } from "./lib/pending-approvals.ts";
 import { copySourceToWorkspace, validateSourceDir } from "./lib/source-copy.ts";
 import type { createGitTransport } from "./lib/transport.ts";
 import { GitHubRefusal, isFingerprint, isId, isRecord, type PublicDraft } from "./lib/types.ts";
@@ -144,26 +147,19 @@ export function createGithubServerFacet(options: GithubServerOptions = {}) {
 			...(options.fetcher && { fetcher: options.fetcher }),
 		});
 
-	const draftThings = new Map<string, Set<IdOf<typeof GithubDraftKind>>>();
-	const trackedRequests = new Set<string>();
+	const approvalStore = pendingApprovalsStore(home);
+	const skipStartupRecovery = Boolean(
+		explicitService && options.home === undefined && process.env.OBO_GITHUB_HOME === undefined,
+	);
 
-	function rememberDraftThing(draftId: string, thing: IdOf<typeof GithubDraftKind>): void {
-		if (!draftId) return;
-		let set = draftThings.get(draftId);
-		if (!set) {
-			set = new Set();
-			draftThings.set(draftId, set);
-		}
-		set.add(thing);
-	}
-
-	async function syncDraftThings(draftId: string, updated: PublicDraft, ctx: Ctx<PiRoamPrincipal>): Promise<void> {
-		const things = draftThings.get(draftId);
-		if (!things || things.size === 0) return;
-		const nextRecord = fromPublicDraft(updated);
-		for (const thing of things) {
-			await DraftRecord.start(thing, nextRecord, ctx).catch(() => undefined);
-		}
+	function isPendingDraft(drafts: readonly PublicDraft[], draftId: string, fingerprint: string): boolean {
+		return drafts.some(
+			(item) =>
+				item.id === draftId &&
+				item.fingerprint === fingerprint &&
+				item.status === "pending_publish" &&
+				!("reconciliationRequired" in item && item.reconciliationRequired),
+		);
 	}
 
 	async function hasDraftInService(draftId: string): Promise<boolean> {
@@ -177,8 +173,121 @@ export function createGithubServerFacet(options: GithubServerOptions = {}) {
 	}
 
 	return defineFacet((host, self) => {
+		const draftThings = new Map<string, Set<IdOf<typeof GithubDraftKind>>>();
+		const trackedRequests = new Set<string>();
+		const facetAbort = new AbortController();
+
+		function rememberDraftThing(draftId: string, thing: IdOf<typeof GithubDraftKind>): void {
+			if (!draftId) return;
+			let set = draftThings.get(draftId);
+			if (!set) {
+				set = new Set();
+				draftThings.set(draftId, set);
+			}
+			set.add(thing);
+		}
+
+		async function syncDraftThings(draftId: string, updated: PublicDraft, ctx: Ctx<PiRoamPrincipal>): Promise<void> {
+			const things = draftThings.get(draftId);
+			if (!things || things.size === 0) return;
+			const nextRecord = fromPublicDraft(updated);
+			for (const thing of things) {
+				await DraftRecord.start(thing, nextRecord, ctx).catch(() => undefined);
+			}
+		}
+
+		function attachApprovalWatcher(serverHost: ServerRuntime["host"], binding: PendingApproval): void {
+			const { request, draftId, fingerprint } = binding;
+			if (trackedRequests.has(request) || facetAbort.signal.aborted) return;
+			trackedRequests.add(request);
+			const watchCtx = withAbortSignal(facetAbort.signal, BACKGROUND_CONTEXT);
+			void serverHost
+				.root(async (rootCtx) => {
+					let settled = false;
+					try {
+						const outcomeRef = await rootCtx.get(RequestOutcomeOf, { request: request as RequestId });
+						const outcome = await until(outcomeRef.outcome, (value) => value.kind !== "open", rootCtx);
+						settled = true;
+						if (
+							outcome.kind === "resolved" &&
+							isRecord(outcome.result) &&
+							typeof outcome.result.publish === "boolean"
+						) {
+							const shouldPublish = outcome.result.publish;
+							try {
+								const updated = await activeCtx.run(rootCtx, () =>
+									shouldPublish
+										? service.publishDraft({
+												draftId,
+												fingerprint,
+												...(rootCtx.abortSignal && { signal: rootCtx.abortSignal }),
+											})
+										: service.discardDraft({
+												draftId,
+												fingerprint,
+												...(rootCtx.abortSignal && { signal: rootCtx.abortSignal }),
+											}),
+								);
+								await syncDraftThings(draftId, updated, rootCtx);
+							} catch {
+								const latest = (await service.list().catch(() => [])).find((item) => item.id === draftId);
+								if (latest) {
+									await syncDraftThings(draftId, latest, rootCtx);
+								}
+							}
+						}
+					} finally {
+						trackedRequests.delete(request);
+						if (settled) {
+							await approvalStore.remove(request).catch(() => undefined);
+						}
+					}
+				}, watchCtx)
+				.catch(() => {
+					trackedRequests.delete(request);
+				});
+		}
+
+		async function recoverPendingApprovals(serverHost: ServerRuntime["host"]): Promise<void> {
+			if (skipStartupRecovery || facetAbort.signal.aborted) return;
+			try {
+				const { kept } = await approvalStore.prune(async (entries) => {
+					const drafts = await service.list();
+					return new Set(
+						entries
+							.filter(
+								(entry) =>
+									trackedRequests.has(entry.request) ||
+									isPendingDraft(drafts, entry.draftId, entry.fingerprint),
+							)
+							.map((entry) => entry.request),
+					);
+				});
+				if (facetAbort.signal.aborted) return;
+				for (const binding of kept) {
+					attachApprovalWatcher(serverHost, binding);
+				}
+			} catch {
+				// Best-effort recovery; do not crash the server facet if the state directory is unavailable.
+			}
+		}
+
 		serveToolSwitches(host, GithubToolsKind, GITHUB_SWITCHES, GithubSwitches);
 		serveRequestTypes(self, [PublishDraftRequest]);
+		contribute(host, githubPlugin.id("approval-recovery"), (objSelf) => {
+			const runtime = objSelf.registry(ServerRuntime);
+			objSelf.open(
+				async () => facetAbort,
+				(controller) => {
+					controller.abort(new Error("obo.github: facet closed"));
+				},
+			);
+			objSelf.on(runtime, ({ value }) => {
+				if (value?.host) {
+					void recoverPendingApprovals(value.host);
+				}
+			});
+		});
 		host.serve(
 			GithubBridge,
 			(_params, _principal, _admitted, objSelf) => {
@@ -229,14 +338,7 @@ export function createGithubServerFacet(options: GithubServerOptions = {}) {
 						if (!isId(draftId) || !isFingerprint(fingerprint)) {
 							throw invalid("args", "Invalid draftId or fingerprint.");
 						}
-						const pending = (await service.list()).find(
-							(item) =>
-								item.id === draftId &&
-								item.fingerprint === fingerprint &&
-								item.status === "pending_publish" &&
-								!("reconciliationRequired" in item && item.reconciliationRequired),
-						);
-						if (!pending) {
+						if (!isPendingDraft(await service.list(), draftId, fingerprint)) {
 							throw invalid("args", `Pending GitHub draft not found for exact fingerprint: ${draftId}`);
 						}
 						if (trackedRequests.has(request)) {
@@ -246,49 +348,14 @@ export function createGithubServerFacet(options: GithubServerOptions = {}) {
 						if (!serverHost) {
 							return { tracked: false };
 						}
-						trackedRequests.add(request);
-						void serverHost
-							.root(async (rootCtx) => {
-								try {
-									const outcomeRef = await rootCtx.get(RequestOutcomeOf, { request: request as RequestId });
-									const settled = await until(outcomeRef.outcome, (value) => value.kind !== "open", rootCtx);
-									if (
-										settled.kind === "resolved" &&
-										isRecord(settled.result) &&
-										typeof settled.result.publish === "boolean"
-									) {
-										const shouldPublish = settled.result.publish;
-										try {
-											const updated = await activeCtx.run(rootCtx, () =>
-												shouldPublish
-													? service.publishDraft({
-															draftId,
-															fingerprint,
-															...(rootCtx.abortSignal && { signal: rootCtx.abortSignal }),
-														})
-													: service.discardDraft({
-															draftId,
-															fingerprint,
-															...(rootCtx.abortSignal && { signal: rootCtx.abortSignal }),
-														}),
-											);
-											await syncDraftThings(draftId, updated, rootCtx);
-										} catch {
-											const latest = (await service.list().catch(() => [])).find(
-												(item) => item.id === draftId,
-											);
-											if (latest) {
-												await syncDraftThings(draftId, latest, rootCtx);
-											}
-										}
-									}
-								} finally {
-									trackedRequests.delete(request);
-								}
-							}, BACKGROUND_CONTEXT)
-							.catch(() => {
-								trackedRequests.delete(request);
-							});
+						const binding: PendingApproval = {
+							request,
+							draftId,
+							fingerprint,
+							trackedAt: Date.now(),
+						};
+						await approvalStore.upsert(binding);
+						attachApprovalWatcher(serverHost, binding);
 						return { tracked: true };
 					},
 				};

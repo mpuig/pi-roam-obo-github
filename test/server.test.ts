@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { BACKGROUND_CONTEXT as context, defineFacet, Request, type SessionId, until } from "@earendil-works/pi-roam/v1";
@@ -14,6 +15,7 @@ import { GithubDraftKind, PublishDraftRequest } from "../contract.ts";
 import { GithubBridge } from "../lib/bridge.ts";
 import { createDraftService, type GitHubAuthority, type IssuedGrantEvent } from "../lib/draft-service.ts";
 import { createJitGrantManager } from "../lib/jit-grant.ts";
+import { type PendingApproval, pendingApprovalsStore } from "../lib/pending-approvals.ts";
 import { classifyGitFailure, createGitTransport, scrubGitStderr } from "../lib/transport.ts";
 import { diffPreviewLimit, GitHubRefusal, isFingerprint } from "../lib/types.ts";
 import { VaultAuthority } from "../lib/vault-authority.ts";
@@ -49,6 +51,21 @@ async function createLocalRemoteRepo(root: string): Promise<{ bareRepo: string; 
 	await gitCmd(seedDir, "push", "origin", "main");
 	const baseCommit = await gitCmd(seedDir, "rev-parse", "HEAD");
 	return { bareRepo, baseCommit };
+}
+
+async function waitFor<T>(check: () => Promise<T | undefined>, label: string, timeoutMs = 5_000): Promise<T> {
+	const deadline = Date.now() + timeoutMs;
+	let lastError: unknown;
+	while (Date.now() < deadline) {
+		try {
+			const value = await check();
+			if (value !== undefined) return value;
+		} catch (error) {
+			lastError = error;
+		}
+		await delay(20);
+	}
+	throw new Error(`Timed out waiting for ${label}${lastError ? `: ${String(lastError)}` : ""}`);
 }
 
 function makeTestAuthority(
@@ -833,6 +850,497 @@ describe("obo.github Pi Roam kindServer", () => {
 			await k.close();
 			await rm(root, { recursive: true, force: true });
 			await rm(workRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("persists pending approval bindings in 0600 pending-approvals.json and preserves them across shutdown", async () => {
+		const root = await mkdtemp(join(tmpdir(), "obo-gh-persist-"));
+		const workRoot = await mkdtemp(join(tmpdir(), "obo-gh-persist-src-"));
+		const { bareRepo } = await createLocalRemoteRepo(root);
+		const repo = "Acme/Widget";
+		const connectionId = randomUUID();
+		const token = "ghp_secretNeverStoredInPendingApprovals123";
+
+		const vaultFacet = {
+			name: "obo.vault",
+			facet: defineFacet((host) => {
+				host.serve(VaultAuthority, () => ({
+					listConnections: async () => [
+						{
+							id: connectionId,
+							provider: "github" as const,
+							account: "acme-bot",
+							allowedScopes: ["repo"],
+							allowedRepos: [repo],
+							allowDraftOnly: true,
+							status: "active" as const,
+						},
+					],
+					selectConnection: async () => ({ connectionId }),
+					consumeJitBearer: async () => ({
+						connectionId,
+						grantId: randomUUID(),
+						bearerToken: token,
+						expiresAt: Date.now() + 30_000,
+					}),
+				}));
+			}),
+		};
+
+		const k = await kindServer(
+			{
+				name: githubPlugin.name,
+				root: ROOT,
+				server: createGithubServerFacet({
+					home: root,
+					git: createGitTransport({ localRemote: bareRepo }),
+				}),
+			},
+			GithubDraftKind,
+			context,
+			[vaultFacet],
+		);
+		let closed = false;
+		try {
+			const session = ids.session("obo-github-persist");
+			const ws = await k.workspace(session);
+			const worker = { kind: "worker", session } as const;
+
+			const srcDir = join(workRoot, "src");
+			await mkdir(srcDir, { recursive: true });
+			await writeFile(join(srcDir, "README.md"), "# Demo\n\nDurable pending approval.\n", "utf8");
+
+			const prepared = await k.host.root(
+				async (ctx) => {
+					const bridge = await ctx.get(GithubBridge, {});
+					return bridge.prepareDraft({ repo, title: "Persist approval", sourceDir: srcDir }, ctx);
+				},
+				context,
+				{ principal: worker },
+			);
+
+			const raised = await k.host.root(async (ctx) => {
+				const things = await ctx.get(Things, {});
+				return raiseAsServer(
+					things,
+					PublishDraftRequest,
+					{
+						workspace: ws,
+						input: {
+							draftId: prepared.id,
+							repo: prepared.repo,
+							title: prepared.title,
+							headBranch: prepared.headBranch,
+							diffStat: prepared.diffStat,
+							diffPreview: prepared.diffPreview,
+							diffTruncated: prepared.diffTruncated,
+							fingerprint: prepared.fingerprint,
+						},
+						why: "Please approve",
+						by: { kind: "agent", session: ws as unknown as SessionId },
+					},
+					ctx,
+				);
+			}, context);
+
+			await k.host.root(
+				async (ctx) => {
+					const bridge = await ctx.get(GithubBridge, {});
+					const tracked = await bridge.trackApproval(
+						{
+							request: raised.request,
+							draftId: prepared.id,
+							fingerprint: prepared.fingerprint,
+						},
+						ctx,
+					);
+					assert.equal(tracked.tracked, true);
+				},
+				context,
+				{ principal: worker },
+			);
+
+			const approvalsPath = join(root, ".obo-github", "pending-approvals.json");
+			const fileStat = await stat(approvalsPath);
+			assert.equal(fileStat.mode & 0o7777, 0o600);
+
+			const raw = await readFile(approvalsPath, "utf8");
+			assert.equal(raw.includes(token), false);
+			const persisted = JSON.parse(raw) as PendingApproval[];
+			assert.equal(persisted.length, 1);
+			assert.equal(persisted[0]?.request, raised.request);
+			assert.equal(persisted[0]?.draftId, prepared.id);
+			assert.equal(persisted[0]?.fingerprint, prepared.fingerprint);
+			assert.equal(typeof persisted[0]?.trackedAt, "number");
+
+			// Stopping the server while the request is still open must NOT remove the persisted binding.
+			await k.close();
+			closed = true;
+
+			const afterClose = JSON.parse(await readFile(approvalsPath, "utf8")) as PendingApproval[];
+			assert.equal(afterClose.length, 1);
+			assert.equal(afterClose[0]?.request, raised.request);
+		} finally {
+			if (!closed) await k.close();
+			await rm(root, { recursive: true, force: true });
+			await rm(workRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("re-attaches pending approval watchers after server restart and settles publish and discard paths", async () => {
+		const root = await mkdtemp(join(tmpdir(), "obo-gh-restart-"));
+		const workRoot = await mkdtemp(join(tmpdir(), "obo-gh-restart-src-"));
+		const { bareRepo } = await createLocalRemoteRepo(root);
+		const repo = "Acme/Widget";
+		const connectionId = randomUUID();
+		const token = "ghp_restartRecoveryToken555";
+		let prCreates = 0;
+
+		const vaultFacet = {
+			name: "obo.vault",
+			facet: defineFacet((host) => {
+				host.serve(VaultAuthority, () => ({
+					listConnections: async () => [
+						{
+							id: connectionId,
+							provider: "github" as const,
+							account: "acme-bot",
+							allowedScopes: ["repo"],
+							allowedRepos: [repo],
+							allowDraftOnly: true,
+							status: "active" as const,
+						},
+					],
+					selectConnection: async () => ({ connectionId }),
+					consumeJitBearer: async () => ({
+						connectionId,
+						grantId: randomUUID(),
+						bearerToken: token,
+						expiresAt: Date.now() + 30_000,
+					}),
+				}));
+			}),
+		};
+
+		const k = await kindServer(
+			{
+				name: githubPlugin.name,
+				root: ROOT,
+				server: createGithubServerFacet({
+					home: root,
+					git: createGitTransport({ localRemote: bareRepo }),
+					fetcher: async () => {
+						prCreates++;
+						return new Response(
+							JSON.stringify({
+								number: 91,
+								html_url: "https://github.com/acme/widget/pull/91",
+								draft: true,
+							}),
+							{ status: 201, headers: { "content-type": "application/json" } },
+						);
+					},
+				}),
+			},
+			GithubDraftKind,
+			context,
+			[vaultFacet],
+		);
+		try {
+			const session = ids.session("obo-github-restart");
+			const ws = await k.workspace(session);
+			const approver = await k.person("Approver", ws);
+			const worker = { kind: "worker", session } as const;
+
+			const srcPublish = join(workRoot, "src-publish");
+			await mkdir(srcPublish, { recursive: true });
+			await writeFile(join(srcPublish, "README.md"), "# Demo\n\nPublish after restart.\n", "utf8");
+
+			const srcDiscard = join(workRoot, "src-discard");
+			await mkdir(srcDiscard, { recursive: true });
+			await writeFile(join(srcDiscard, "README.md"), "# Demo\n\nDiscard after restart.\n", "utf8");
+
+			const preparedPublish = await k.host.root(
+				async (ctx) => {
+					const bridge = await ctx.get(GithubBridge, {});
+					return bridge.prepareDraft({ repo, title: "Publish after restart", sourceDir: srcPublish }, ctx);
+				},
+				context,
+				{ principal: worker },
+			);
+			const preparedDiscard = await k.host.root(
+				async (ctx) => {
+					const bridge = await ctx.get(GithubBridge, {});
+					return bridge.prepareDraft({ repo, title: "Discard after restart", sourceDir: srcDiscard }, ctx);
+				},
+				context,
+				{ principal: worker },
+			);
+
+			const draftThingDiscard = await k.thingIn(ws, preparedDiscard.title, {
+				draftId: preparedDiscard.id,
+				repo: preparedDiscard.repo,
+				title: preparedDiscard.title,
+				headBranch: preparedDiscard.headBranch,
+				baseBranch: preparedDiscard.baseBranch,
+				diffStat: preparedDiscard.diffStat,
+				diffPreview: preparedDiscard.diffPreview,
+				diffTruncated: preparedDiscard.diffTruncated,
+				fingerprint: preparedDiscard.fingerprint,
+				status: preparedDiscard.status,
+				prUrl: null,
+				reconciliationRequired: false,
+				cleanupStatus: preparedDiscard.cleanupStatus,
+			});
+			await k.role(ws, draftThingDiscard, { kind: "person", person: approver.person }, "participant");
+
+			const raiseDraft = (draft: typeof preparedPublish) =>
+				k.host.root(async (ctx) => {
+					const things = await ctx.get(Things, {});
+					return raiseAsServer(
+						things,
+						PublishDraftRequest,
+						{
+							workspace: ws,
+							input: {
+								draftId: draft.id,
+								repo: draft.repo,
+								title: draft.title,
+								headBranch: draft.headBranch,
+								diffStat: draft.diffStat,
+								diffPreview: draft.diffPreview,
+								diffTruncated: draft.diffTruncated,
+								fingerprint: draft.fingerprint,
+							},
+							why: `Review ${draft.title}`,
+							by: { kind: "agent", session: ws as unknown as SessionId },
+						},
+						ctx,
+					);
+				}, context);
+
+			const raisedPublish = await raiseDraft(preparedPublish);
+			const raisedDiscard = await raiseDraft(preparedDiscard);
+
+			await k.host.root(
+				async (ctx) => {
+					const bridge = await ctx.get(GithubBridge, {});
+					await bridge.trackApproval(
+						{
+							request: raisedPublish.request,
+							draftId: preparedPublish.id,
+							fingerprint: preparedPublish.fingerprint,
+						},
+						ctx,
+					);
+					await bridge.trackApproval(
+						{
+							request: raisedDiscard.request,
+							draftId: preparedDiscard.id,
+							fingerprint: preparedDiscard.fingerprint,
+						},
+						ctx,
+					);
+				},
+				context,
+				{ principal: worker },
+			);
+
+			const store = pendingApprovalsStore(root);
+			assert.equal((await store.list()).length, 2);
+
+			// Simulate server restart: tears down the facet (aborting in-flight watchers and clearing in-memory
+			// trackedRequests & draftThings) and starts a fresh facet activation against the persisted file.
+			await k.reload();
+			assert.equal((await store.list()).length, 2);
+
+			// 1) Settle publish WITHOUT mounting a GithubDraftKind thing (verifies syncDraftThings is safe when empty).
+			await k.host.root(
+				async (ctx) => {
+					const req = await ctx.get(Request, { request: raisedPublish.request });
+					await req.answer!({ answer: { publish: true } }, ctx);
+				},
+				context,
+				{ principal: approver },
+			);
+
+			const readerService = createDraftService({
+				home: root,
+				authority: makeTestAuthority(repo).authority,
+			});
+			const settledPublish = await waitFor(async () => {
+				const found = (await readerService.list()).find((d) => d.id === preparedPublish.id);
+				return found?.status === "published" && found.cleanupStatus === "complete" ? found : undefined;
+			}, "re-attached publish settlement");
+
+			assert.equal(
+				"prUrl" in settledPublish ? settledPublish.prUrl : undefined,
+				"https://github.com/acme/widget/pull/91",
+			);
+			assert.equal(prCreates, 1);
+
+			const remoteRef = await gitCmd(
+				root,
+				"--git-dir",
+				bareRepo,
+				"rev-parse",
+				"--verify",
+				`refs/heads/${preparedPublish.headBranch}`,
+			);
+			assert.match(remoteRef, /^[a-f0-9]{40}$/);
+
+			// The settled publish entry is removed while the still-open discard entry remains persisted.
+			await waitFor(async () => {
+				const remaining = await store.list();
+				return remaining.length === 1 && remaining[0]?.request === raisedDiscard.request ? remaining : undefined;
+			}, "publish entry cleanup");
+
+			// 2) Mount the discard GithubDraftKind thing after restart, then decline via Inbox -> syncs cleanly.
+			await k.holding(approver, ws, draftThingDiscard, async (ref, ctx) => {
+				await until(ref.status!, (v) => v === "pending_publish", within("mounted pending status", ctx));
+				await k.host.root(
+					async (answerCtx) => {
+						const req = await answerCtx.get(Request, { request: raisedDiscard.request });
+						await req.answer!({ answer: { publish: false } }, answerCtx);
+					},
+					context,
+					{ principal: approver },
+				);
+				await until(ref.status!, (v) => v === "discarded", within("re-attached discard status", ctx));
+				await until(ref.cleanupStatus!, (v) => v === "complete", within("re-attached discard cleanup", ctx));
+			});
+
+			await assert.rejects(() =>
+				gitCmd(root, "--git-dir", bareRepo, "rev-parse", "--verify", `refs/heads/${preparedDiscard.headBranch}`),
+			);
+			assert.equal(prCreates, 1);
+
+			await waitFor(
+				async () => ((await store.list()).length === 0 ? true : undefined),
+				"all pending approvals cleared",
+			);
+		} finally {
+			await k.close();
+			await rm(root, { recursive: true, force: true });
+			await rm(workRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("prunes stale pending approval entries on fresh server startup without dispatching publish or discard", async () => {
+		const root = await mkdtemp(join(tmpdir(), "obo-gh-prune-"));
+		const { bareRepo } = await createLocalRemoteRepo(root);
+		const repo = "Acme/Widget";
+		const { authority } = makeTestAuthority(repo);
+		let failPr = false;
+
+		const baseService = createDraftService({
+			home: root,
+			authority,
+			git: createGitTransport({ localRemote: bareRepo }),
+			fetcher: async () =>
+				failPr
+					? new Response(JSON.stringify({ message: "upstream failure" }), { status: 500 })
+					: new Response(
+							JSON.stringify({
+								number: 33,
+								html_url: "https://github.com/acme/widget/pull/33",
+								draft: true,
+							}),
+							{ status: 201, headers: { "content-type": "application/json" } },
+						),
+		});
+
+		const publishedDraft = await baseService.prepareDraft({
+			repo,
+			title: "Already published",
+			prepareWorkspace: async ({ workspace }) => {
+				await writeFile(join(workspace, "a.txt"), "a\n", "utf8");
+			},
+		});
+		await baseService.publishDraft({ draftId: publishedDraft.id, fingerprint: publishedDraft.fingerprint });
+
+		const discardedDraft = await baseService.prepareDraft({
+			repo,
+			title: "Already discarded",
+			prepareWorkspace: async ({ workspace }) => {
+				await writeFile(join(workspace, "b.txt"), "b\n", "utf8");
+			},
+		});
+		await baseService.discardDraft({ draftId: discardedDraft.id, fingerprint: discardedDraft.fingerprint });
+
+		failPr = true;
+		const reconcileDraft = await baseService.prepareDraft({
+			repo,
+			title: "Needs reconciliation",
+			prepareWorkspace: async ({ workspace }) => {
+				await writeFile(join(workspace, "c.txt"), "c\n", "utf8");
+			},
+		});
+		await assert.rejects(() =>
+			baseService.publishDraft({ draftId: reconcileDraft.id, fingerprint: reconcileDraft.fingerprint }),
+		);
+
+		const store = pendingApprovalsStore(root);
+		const now = Date.now();
+		await store.upsert({
+			request: "req-already-published",
+			draftId: publishedDraft.id,
+			fingerprint: publishedDraft.fingerprint,
+			trackedAt: now,
+		});
+		await store.upsert({
+			request: "req-already-discarded",
+			draftId: discardedDraft.id,
+			fingerprint: discardedDraft.fingerprint,
+			trackedAt: now,
+		});
+		await store.upsert({
+			request: "req-reconciliation-required",
+			draftId: reconcileDraft.id,
+			fingerprint: reconcileDraft.fingerprint,
+			trackedAt: now,
+		});
+		await store.upsert({
+			request: "req-missing-draft",
+			draftId: randomUUID(),
+			fingerprint: "a".repeat(64),
+			trackedAt: now,
+		});
+		assert.equal((await store.list()).length, 4);
+
+		let publishCalls = 0;
+		let discardCalls = 0;
+		const spiedService: typeof baseService = {
+			...baseService,
+			publishDraft: async (input) => {
+				publishCalls++;
+				return baseService.publishDraft(input);
+			},
+			discardDraft: async (input) => {
+				discardCalls++;
+				return baseService.discardDraft(input);
+			},
+		};
+
+		const k = await kindServer(
+			{
+				name: githubPlugin.name,
+				root: ROOT,
+				server: createGithubServerFacet({ home: root, service: spiedService }),
+			},
+			GithubDraftKind,
+			context,
+		);
+		try {
+			await waitFor(
+				async () => ((await store.list()).length === 0 ? true : undefined),
+				"stale entries pruned on startup",
+			);
+			assert.equal(publishCalls, 0);
+			assert.equal(discardCalls, 0);
+		} finally {
+			await k.close();
+			await rm(root, { recursive: true, force: true });
 		}
 	});
 });
