@@ -1,8 +1,10 @@
 # Obo GitHub
 
-A native [Pi Roam](https://earendil.com/posts/pi-roam/) (`1.12+`) plugin for two-step **GitHub Draft PRs** with collapsible **Show diff** review in the Pi Roam Inbox, single-use JIT grants, push restricted to `obo/…` branches, and explicit reconciliation fences against blind retries.
+Publish a Draft PR from your phone or desktop without handing GitHub credentials to the agent—and if the connection drops right before the reply comes back, know what you authorized and never retry blindly.
 
-Part of the **Obo** (*on behalf of*) plugin family alongside `pi-roam-obo-vault` and `pi-roam-obo-gmail`.
+A native [Pi Roam](https://earendil.com/posts/pi-roam/) (`1.12+`) plugin for two-step **GitHub Draft PRs** with collapsible **Show diff** review in the Pi Roam Inbox, separate single-use JIT grants for push and PR creation, push restricted to `obo/…` branches, and explicit reconciliation fences (`reconciliationRequired`) when an external outcome is uncertain.
+
+Part of the [Obo](https://github.com/mpuig/obo) (*on behalf of*) plugin family alongside [pi-roam-obo-vault](https://github.com/mpuig/pi-roam-obo-vault) and [pi-roam-obo-gmail](https://github.com/mpuig/pi-roam-obo-gmail).
 
 ## Install
 
